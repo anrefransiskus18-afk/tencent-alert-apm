@@ -198,7 +198,7 @@ function formatAlert(payload) {
   );
 
   const lines = [
-    `${status.emoji} <b>COMET PRODUCTION ALERT</b>`,
+    `${status.emoji} <b>Alert Tencent Cloud Apm</b>`,
     "",
     `🔔 <b>Status:</b> ${escapeHtml(status.label)}`,
     `⚠️ <b>Severity:</b> ${escapeHtml(level)}`,
@@ -276,7 +276,7 @@ function formatAlert(payload) {
   lines.push(
     "",
     "━━━━━━━━━━━━━━━━━━",
-    "<i>COMET Centralized Monitoring</i>",
+    "<iAlert Tencent Cloud Apm</i>",
     "<i>Powered by Tencent Cloud + Railway</i>"
   );
 
@@ -319,7 +319,7 @@ async function sendTelegramMessage(message) {
 
 app.get("/", (req, res) => {
   res.status(200).json({
-    service: "COMET Tencent APM Telegram Integration",
+    service: "Tencent APM Telegram Integration",
     status: "running",
     environment: process.env.NODE_ENV || "production",
     timestamp: new Date().toISOString()
@@ -471,7 +471,7 @@ app.use((error, req, res, next) => {
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log("====================================");
-  console.log("COMET APM TELEGRAM INTEGRATION");
+  console.log("Alert Tencent Cloud Apm");
   console.log("====================================");
   console.log(`Server running on port ${PORT}`);
   console.log("Health endpoint: /health");
