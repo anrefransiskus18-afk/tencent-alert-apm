@@ -7,8 +7,6 @@ const crypto = require("crypto");
 
 const app = express();
 
-app.use(express.json({ limit: "2mb" }));
-
 // ======================================================
 // 1. CONFIGURATION
 // ======================================================
@@ -28,20 +26,36 @@ const MAX_QUEUE_SIZE = 500;
 const DEDUPE_WINDOW_MS = 5 * 60 * 1000;
 const MAX_TELEGRAM_LENGTH = 3900;
 
-// Validasi environment variables
+// ======================================================
+// 2. ENVIRONMENT VALIDATION
+// ======================================================
+
 if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || !WEBHOOK_SECRET) {
-  console.error("[CONFIG ERROR] Missing environment variables:");
-  console.error({
-    TELEGRAM_BOT_TOKEN: !!TELEGRAM_BOT_TOKEN,
-    TELEGRAM_CHAT_ID: !!TELEGRAM_CHAT_ID,
-    WEBHOOK_SECRET: !!WEBHOOK_SECRET
+  console.error("[CONFIG ERROR] Missing environment variables", {
+    TELEGRAM_BOT_TOKEN: Boolean(TELEGRAM_BOT_TOKEN),
+    TELEGRAM_CHAT_ID: Boolean(TELEGRAM_CHAT_ID),
+    WEBHOOK_SECRET: Boolean(WEBHOOK_SECRET)
   });
 
   process.exit(1);
 }
 
 // ======================================================
-// 2. GLOBAL QUEUE
+// 3. JSON BODY PARSER
+// ======================================================
+
+app.use(
+  express.json({
+    limit: "2mb",
+    strict: true,
+    verify: (req, res, buffer) => {
+      req.rawBody = buffer.toString("utf8");
+    }
+  })
+);
+
+// ======================================================
+// 4. QUEUE & DEDUPLICATION
 // ======================================================
 
 const messageQueue = [];
@@ -53,32 +67,64 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function createPayloadHash(payload) {
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(payload))
+    .digest("hex");
+}
+
+function cleanupProcessedEvents() {
+  const now = Date.now();
+
+  for (const [hash, timestamp] of processedEvents.entries()) {
+    if (now - timestamp > DEDUPE_WINDOW_MS) {
+      processedEvents.delete(hash);
+    }
+  }
+}
+
+function isDuplicate(payload) {
+  cleanupProcessedEvents();
+
+  const hash = createPayloadHash(payload);
+  return processedEvents.has(hash);
+}
+
+function markAsProcessed(payload) {
+  const hash = createPayloadHash(payload);
+  processedEvents.set(hash, Date.now());
+}
+
 // ======================================================
-// 3. TEXT HELPERS
+// 5. TEXT HELPERS
 // ======================================================
 
-function displayValue(value, fallback = "Tidak dikirim Tencent") {
+function displayValue(value, fallback = "Tidak tersedia") {
   if (value === undefined || value === null) {
     return fallback;
   }
 
-  const text = String(value).trim();
+  if (typeof value === "object") {
+    return JSON.stringify(value);
+  }
 
-  if (!text || text.toLowerCase() === "null") {
+  const result = String(value).trim();
+
+  if (!result || result.toLowerCase() === "null") {
     return fallback;
   }
 
-  return text;
+  return result;
 }
 
-// Membersihkan karakter kontrol yang tidak diperlukan
-function cleanText(value, fallback = "Tidak dikirim Tencent") {
+function cleanText(value, fallback = "Tidak tersedia") {
   return displayValue(value, fallback)
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
 }
 
 // ======================================================
-// 4. PARSE TENCENT APM OBJECT
+// 6. PARSE TENCENT APM OBJECT
 // ======================================================
 
 function parseAlertObject(objectValue) {
@@ -86,7 +132,7 @@ function parseAlertObject(objectValue) {
     return {};
   }
 
-  // Jika Tencent mengirim object JSON
+  // Tencent mengirim object JSON
   if (
     typeof objectValue === "object" &&
     !Array.isArray(objectValue)
@@ -95,10 +141,15 @@ function parseAlertObject(objectValue) {
   }
 
   const result = {};
+  const text = String(objectValue);
 
-  // Contoh:
+  // Format umum:
   // Workspace=xxx, Caller Role=server, Application=xxx
-  const parts = String(objectValue).split(/,\s*(?=[^,=]+?=)/);
+  //
+  // Pemisah koma hanya dianggap pemisah field jika
+  // setelahnya terdapat pola "key=".
+
+  const parts = text.split(/,\s*(?=[^,=]+?=)/);
 
   for (const part of parts) {
     const separator = part.indexOf("=");
@@ -119,12 +170,15 @@ function parseAlertObject(objectValue) {
 }
 
 // ======================================================
-// 5. ALERT STATUS MAPPING
+// 7. STATUS MAPPING
 // ======================================================
 
 function getAlertStatus(alert) {
   const rawStatus = displayValue(
-    alert.status || alert.status_level_fmt,
+    alert.status ||
+    alert.status_raw ||
+    alert.status_level_fmt ||
+    alert.status_formatted,
     "UNKNOWN"
   );
 
@@ -133,7 +187,7 @@ function getAlertStatus(alert) {
   if (
     status.includes("recover") ||
     status.includes("resolved") ||
-    status.includes("normal")
+    status === "normal"
   ) {
     return "RECOVERY";
   }
@@ -147,9 +201,9 @@ function getAlertStatus(alert) {
   }
 
   if (
-    status.includes("alarm") ||
+    status.includes("trigger") ||
     status.includes("firing") ||
-    status.includes("trigger")
+    status.includes("alarm")
   ) {
     return "FIRING";
   }
@@ -158,7 +212,6 @@ function getAlertStatus(alert) {
     return "CONTINUE";
   }
 
-  // Pertahankan status asli dari Tencent
   return rawStatus.toUpperCase();
 }
 
@@ -182,116 +235,150 @@ function getStatusIcon(status) {
 }
 
 // ======================================================
-// 6. FORMAT TELEGRAM MESSAGE
+// 8. FORMAT IT DT ALERT APM
 // ======================================================
 
 function formatAlert(payload) {
   const account = payload.account || {};
   const alert = payload.alert || {};
 
-  const objectFields = parseAlertObject(alert.object);
+  const fields = parseAlertObject(alert.object);
 
   const status = getAlertStatus(alert);
   const statusIcon = getStatusIcon(status);
 
-  const severity = cleanText(
-    alert.level || alert.current_level_fmt
-  );
+  // APM DETAILS
+  const workspace = fields["Workspace"];
+  const callerRole = fields["Caller Role"];
+  const application = fields["Application"];
+  const instance = fields["Instance"];
+  const interfaceName = fields["Interface"];
 
-  // APM fields
-  const workspace = objectFields["Workspace"];
-  const callerRole = objectFields["Caller Role"];
-  const application = objectFields["Application"];
-  const instance = objectFields["Instance"];
-  const interfaceName = objectFields["Interface"];
+  // KUBERNETES
+  const clusterId = fields["K8s Cluster Id"];
+  const deployment = fields["K8s Deployment"];
 
-  // Kubernetes fields
-  const clusterId = objectFields["K8s Cluster Id"];
-  const deployment = objectFields["K8s Deployment"];
+  // SERVICE DETAILS
+  const peerService = fields["Peer Service"];
+  const serviceVersion = fields["Service Version"];
+  const statusCode = fields["Status Code"];
+  const errorType = fields["Error Type"];
 
-  // Service fields
-  const peerService = objectFields["Peer Service"];
-  const serviceVersion = objectFields["Service Version"];
-  const statusCode = objectFields["Status Code"];
-  const errorType = objectFields["Error Type"];
+  // REGION FALLBACK
+  const region =
+    alert.region ||
+    alert.region_formatted ||
+    alert.region_fmt;
 
-  const currentValue =
-    alert.current_value || alert.current_value_content;
-
+  // TIMING
   const triggeredTime =
-    alert.triggered_time || alert.first_trigger_time_fmt;
+    alert.triggered_time ||
+    alert.first_trigger_time_fmt ||
+    alert.trigger_time_fmt;
 
   const duration =
-    alert.duration || alert.duration_fmt;
+    alert.duration ||
+    alert.duration_fmt;
 
   const recoveryTime =
-    alert.recovery_time || alert.recovery_time_fmt;
+    alert.recovery_time ||
+    alert.recovery_time_fmt;
 
-  const region =
-    alert.region || alert.region_fmt;
+  const recoveryDisplay = recoveryTime
+    ? cleanText(recoveryTime)
+    : status === "RECOVERY"
+      ? "Waktu recovery tidak tersedia"
+      : "Belum recovery (alert masih aktif)";
 
-  const tooltip =
-    alert.tooltip || alert.tooltip_text;
+  // METRIC
+  const currentValue =
+    alert.current_value ||
+    alert.current_value_content;
 
   const lines = [
     `${statusIcon} IT DT ALERT APM`,
     "━━━━━━━━━━━━━━━━━━━━",
     "",
-    "GENERAL",
-    `Status       : ${status}`,
-    `Severity     : ${cleanText(severity)}`,
-    `Alert Name   : ${cleanText(alert.server_name)}`,
-    `Content      : ${cleanText(alert.content)}`,
+    `📌 ${status}  |  ${cleanText(
+      alert.level || alert.current_level_fmt
+    )}`,
     "",
-    "ACCOUNT",
-    `Account ID   : ${cleanText(account.uin)}`,
-    `Nickname     : ${cleanText(account.nickname)}`,
+    "🧭 ALERT INFORMATION",
+    `• Name       : ${cleanText(alert.server_name)}`,
+    `• Message    : ${cleanText(alert.content)}`,
+    `• Policy     : ${cleanText(alert.policy_name)}`,
+    `• Policy ID  : ${cleanText(alert.policy_id)}`,
     "",
-    "APM DETAILS",
-    `Workspace    : ${cleanText(workspace)}`,
-    `Caller Role  : ${cleanText(callerRole)}`,
-    `Application  : ${cleanText(application)}`,
-    `Instance     : ${cleanText(instance)}`,
-    `Interface    : ${cleanText(interfaceName)}`,
+    "🖥️ APPLICATION",
+    `• Application: ${cleanText(application)}`,
+    `• Workspace  : ${cleanText(workspace)}`,
+    `• Instance   : ${cleanText(instance)}`,
+    `• Interface  : ${cleanText(interfaceName)}`,
+    `• Caller Role: ${cleanText(callerRole)}`,
     "",
-    "KUBERNETES",
-    `Cluster ID   : ${cleanText(clusterId)}`,
-    `Deployment   : ${cleanText(deployment)}`,
+    "☸️ KUBERNETES",
+    `• Cluster    : ${cleanText(clusterId)}`,
+    `• Deployment : ${cleanText(deployment)}`,
     "",
-    "SERVICE DETAILS",
-    `Peer Service : ${cleanText(peerService)}`,
-    `Version      : ${cleanText(serviceVersion)}`,
-    `Status Code  : ${cleanText(statusCode)}`,
-    `Error Type   : ${cleanText(errorType)}`,
+    "🔗 SERVICE DETAILS",
+    `• Peer       : ${cleanText(peerService)}`,
+    `• Version    : ${cleanText(
+      serviceVersion,
+      "Metadata service tidak tersedia"
+    )}`,
+    `• Status Code: ${cleanText(statusCode)}`,
+    `• Error Type : ${cleanText(errorType)}`,
     "",
-    "METRIC",
-    `Current Value: ${cleanText(currentValue)}`,
+    "📊 METRIC",
+    `• Current    : ${cleanText(currentValue)}`,
     "",
-    "PROJECT",
-    `Project      : ${cleanText(alert.project_name)}`,
-    `Region       : ${cleanText(region)}`,
-    `App ID       : ${cleanText(alert.app_id)}`,
-    `Policy       : ${cleanText(alert.policy_name)}`,
+    "🌏 ENVIRONMENT",
+    `• Account    : ${cleanText(account.uin)}`,
+    `• Nickname   : ${cleanText(account.nickname)}`,
+    `• Project    : ${cleanText(
+      alert.project_name,
+      "Tidak disediakan Tencent"
+    )}`,
+    `• Region     : ${cleanText(
+      region,
+      "Tidak disediakan Tencent"
+    )}`,
+    `• App ID     : ${cleanText(alert.app_id)}`,
     "",
-    "TIMING",
-    `Triggered    : ${cleanText(triggeredTime)}`,
-    `Duration     : ${cleanText(duration)}`,
-    `Recovery     : ${cleanText(recoveryTime)}`,
+    "⏱️ TIMELINE",
+    `• Triggered  : ${cleanText(triggeredTime)}`,
+    `• Duration   : ${cleanText(duration)}`,
+    `• Recovery   : ${recoveryDisplay}`,
     "",
-    "SOURCE",
-    `Provider     : ${cleanText(payload.source, "Tencent Cloud")}`,
-    `Monitoring   : ${cleanText(payload.monitoring_type, "Cloud Monitor")}`
+    "━━━━━━━━━━━━━━━━━━━━",
+    `Source: ${cleanText(payload.source, "Tencent Cloud")}`,
+    `Monitoring: ${cleanText(
+      payload.monitoring_type,
+      "Cloud Monitor"
+    )}`
   ];
+
+  // Additional information
+  const tooltip = alert.tooltip || alert.tooltip_text;
 
   if (tooltip) {
     lines.push(
       "",
-      "ADDITIONAL INFORMATION",
+      "ℹ️ ADDITIONAL INFORMATION",
       cleanText(tooltip)
     );
   }
 
-  // Console link
+  // Raw object fallback
+  if (Object.keys(fields).length === 0 && alert.object) {
+    lines.push(
+      "",
+      "📋 RAW ALERT OBJECT",
+      cleanText(alert.object)
+    );
+  }
+
+  // Console URL
   const consoleLink = alert.console_link;
 
   if (
@@ -300,72 +387,24 @@ function formatAlert(payload) {
   ) {
     lines.push(
       "",
-      "CONSOLE",
+      "🔎 OPEN ALERT DETAILS",
       consoleLink
-    );
-  }
-
-  // Informasi object asli sebagai fallback
-  if (
-    Object.keys(objectFields).length === 0 &&
-    alert.object
-  ) {
-    lines.push(
-      "",
-      "RAW ALERT OBJECT",
-      cleanText(alert.object)
     );
   }
 
   let message = lines.join("\n");
 
-  // Telegram memiliki batas panjang pesan
   if (message.length > MAX_TELEGRAM_LENGTH) {
     message =
-      message.substring(0, MAX_TELEGRAM_LENGTH - 40) +
-      "\n\n[Pesan dipotong karena batas Telegram]";
+      message.substring(0, MAX_TELEGRAM_LENGTH - 50) +
+      "\n\n[Additional content truncated]";
   }
 
   return message;
 }
 
 // ======================================================
-// 7. DEDUPLICATION
-// ======================================================
-
-function createPayloadHash(payload) {
-  return crypto
-    .createHash("sha256")
-    .update(JSON.stringify(payload))
-    .digest("hex");
-}
-
-function cleanupProcessedEvents() {
-  const now = Date.now();
-
-  for (const [hash, timestamp] of processedEvents.entries()) {
-    if (now - timestamp > DEDUPE_WINDOW_MS) {
-      processedEvents.delete(hash);
-    }
-  }
-}
-
-function isDuplicate(payload) {
-  cleanupProcessedEvents();
-
-  const hash = createPayloadHash(payload);
-
-  return processedEvents.has(hash);
-}
-
-function markAsProcessed(payload) {
-  const hash = createPayloadHash(payload);
-
-  processedEvents.set(hash, Date.now());
-}
-
-// ======================================================
-// 8. TELEGRAM SENDER WITH AUTOMATIC RETRY
+// 9. TELEGRAM SENDER
 // ======================================================
 
 async function sendTelegramMessage(message) {
@@ -378,17 +417,16 @@ async function sendTelegramMessage(message) {
           text: message,
           disable_web_page_preview: true
 
-          // Tidak menggunakan parse_mode.
-          // Menghindari error Unsupported start tag.
+          // Tidak menggunakan parse_mode HTML/Markdown.
+          // Mencegah error Unsupported start tag.
         },
         {
-          timeout: 15000
+          timeout: 20000
         }
       );
 
       if (response.data && response.data.ok) {
         console.log("[TELEGRAM] Message sent successfully");
-
         return true;
       }
 
@@ -420,11 +458,10 @@ async function sendTelegramMessage(message) {
         );
 
         await sleep(waitMs);
-
         continue;
       }
 
-      // Retry untuk error lainnya
+      // Retry error lainnya
       if (attempt < MAX_RETRIES) {
         const waitMs = Math.min(
           2000 * Math.pow(2, attempt - 1),
@@ -448,8 +485,30 @@ async function sendTelegramMessage(message) {
 }
 
 // ======================================================
-// 9. QUEUE WORKER
+// 10. QUEUE SYSTEM
 // ======================================================
+
+function enqueueMessage(text) {
+  if (messageQueue.length >= MAX_QUEUE_SIZE) {
+    return false;
+  }
+
+  const id = crypto.randomUUID();
+
+  messageQueue.push({
+    id,
+    text,
+    createdAt: Date.now()
+  });
+
+  console.log(
+    `[QUEUE] Message added. ID: ${id}. Queue size: ${messageQueue.length}`
+  );
+
+  setImmediate(processQueue);
+
+  return true;
+}
 
 async function processQueue() {
   if (workerRunning) {
@@ -463,7 +522,7 @@ async function processQueue() {
       const item = messageQueue.shift();
 
       console.log(
-        `[QUEUE] Sending message. Remaining: ${messageQueue.length}`
+        `[QUEUE] Sending ${item.id}. Remaining: ${messageQueue.length}`
       );
 
       const success = await sendTelegramMessage(item.text);
@@ -485,37 +544,14 @@ async function processQueue() {
   } finally {
     workerRunning = false;
 
-    // Memproses pesan yang masuk saat worker berhenti
     if (messageQueue.length > 0) {
       setImmediate(processQueue);
     }
   }
 }
 
-function enqueueMessage(text) {
-  if (messageQueue.length >= MAX_QUEUE_SIZE) {
-    return false;
-  }
-
-  const id = crypto.randomUUID();
-
-  messageQueue.push({
-    id,
-    text,
-    createdAt: Date.now()
-  });
-
-  console.log(
-    `[QUEUE] Message added. ID: ${id}. Total: ${messageQueue.length}`
-  );
-
-  setImmediate(processQueue);
-
-  return true;
-}
-
 // ======================================================
-// 10. HEALTH CHECK
+// 11. HEALTH CHECK
 // ======================================================
 
 app.get("/", (req, res) => {
@@ -538,7 +574,7 @@ app.get("/health", (req, res) => {
 });
 
 // ======================================================
-// 11. TENCENT CLOUD WEBHOOK
+// 12. TENCENT WEBHOOK
 // ======================================================
 
 app.post("/tencent-apm-alert", (req, res) => {
@@ -549,7 +585,7 @@ app.post("/tencent-apm-alert", (req, res) => {
     req.headers["content-type"]
   );
 
-  // Validasi webhook secret
+  // Secret validation
   const receivedSecret = req.get("X-Webhook-Secret");
 
   if (receivedSecret !== WEBHOOK_SECRET) {
@@ -563,7 +599,7 @@ app.post("/tencent-apm-alert", (req, res) => {
 
   const payload = req.body;
 
-  // Validasi payload
+  // Payload validation
   if (
     !payload ||
     typeof payload !== "object" ||
@@ -584,7 +620,12 @@ app.post("/tencent-apm-alert", (req, res) => {
     Object.keys(payload)
   );
 
-  // Cek callback duplikat
+  console.log(
+    "[WEBHOOK] Alert fields:",
+    Object.keys(payload.alert)
+  );
+
+  // Duplicate callback check
   if (isDuplicate(payload)) {
     console.log("[WEBHOOK] Duplicate callback ignored");
 
@@ -595,10 +636,10 @@ app.post("/tencent-apm-alert", (req, res) => {
     });
   }
 
-  // Format pesan
+  // Format Telegram message
   const telegramMessage = formatAlert(payload);
 
-  // Masukkan ke antrean
+  // Queue message
   const accepted = enqueueMessage(telegramMessage);
 
   if (!accepted) {
@@ -610,10 +651,10 @@ app.post("/tencent-apm-alert", (req, res) => {
     });
   }
 
-  // Tandai hanya setelah pesan berhasil masuk antrean
+  // Mark as processed after accepted into queue
   markAsProcessed(payload);
 
-  // Langsung acknowledge callback Tencent
+  // Acknowledge Tencent immediately
   return res.status(200).json({
     ok: true,
     queued: true,
@@ -623,10 +664,32 @@ app.post("/tencent-apm-alert", (req, res) => {
 });
 
 // ======================================================
-// 12. ERROR HANDLING
+// 13. JSON PARSING ERROR HANDLER
 // ======================================================
 
-// Route tidak ditemukan
+app.use((error, req, res, next) => {
+  if (error instanceof SyntaxError && error.status === 400) {
+    console.error("[INVALID JSON]", {
+      message: error.message,
+      body_preview: req.rawBody
+        ? req.rawBody.substring(0, 1000)
+        : "Raw body unavailable"
+    });
+
+    return res.status(400).json({
+      ok: false,
+      message: "Invalid JSON payload from Tencent",
+      detail: error.message
+    });
+  }
+
+  next(error);
+});
+
+// ======================================================
+// 14. ROUTE NOT FOUND
+// ======================================================
+
 app.use((req, res) => {
   res.status(404).json({
     ok: false,
@@ -634,30 +697,28 @@ app.use((req, res) => {
   });
 });
 
-// Global error handler
+// ======================================================
+// 15. GLOBAL ERROR HANDLER
+// ======================================================
+
 app.use((error, req, res, next) => {
   console.error("[SERVER ERROR]", error.message);
 
-  if (error.type === "entity.parse.failed") {
-    return res.status(400).json({
+  if (!res.headersSent) {
+    res.status(500).json({
       ok: false,
-      message: "Invalid JSON request body"
+      message: "Internal server error"
     });
   }
-
-  res.status(500).json({
-    ok: false,
-    message: "Internal server error"
-  });
 });
 
 // ======================================================
-// 13. START SERVER
+// 16. START SERVER
 // ======================================================
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log("==========================================");
-  console.log("       IT DT ALERT APM");
+  console.log("          IT DT ALERT APM");
   console.log("==========================================");
   console.log(`Server running on port ${PORT}`);
   console.log("Webhook: /tencent-apm-alert");
@@ -667,5 +728,6 @@ app.listen(PORT, "0.0.0.0", () => {
   console.log("Automatic retry    : ENABLED");
   console.log("Duplicate filter   : ENABLED");
   console.log("Telegram HTML      : DISABLED");
+  console.log("APM object parser  : ENABLED");
   console.log("==========================================");
 });
