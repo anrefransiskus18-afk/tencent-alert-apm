@@ -182,7 +182,7 @@ function formatAlert(payload) {
   ]);
 
   const lines = [
-    `${status.emoji} <b>COMET PRODUCTION ALERT</b>`,
+    `${status.emoji} <b>Alert Apm IT DT </b>`,
     "",
     `📌 <b>Alert:</b> ${escapeHtml(alertName)}`,
     `📊 <b>Application:</b> ${escapeHtml(application)}`,
@@ -215,7 +215,7 @@ function formatAlert(payload) {
   );
   lines.push("");
   lines.push(
-    "<i>COMET Centralized Monitoring</i>"
+    "<i>Tencent APM Centralized Monitoring</i>"
   );
 
   let message = lines.join("\n");
@@ -382,7 +382,7 @@ app.use((error, req, res, next) => {
 app.listen(PORT, "0.0.0.0", () => {
 
   console.log("------------------------------------");
-  console.log("COMET APM TELEGRAM INTEGRATION");
+  console.log("Alert DT APM TELEGRAM INTEGRATION");
   console.log("------------------------------------");
   console.log(`Server running on port ${PORT}`);
   console.log("Health check: /health");
