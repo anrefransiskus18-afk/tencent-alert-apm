@@ -6,28 +6,27 @@ const axios = require("axios");
 
 const app = express();
 
-app.use(express.json({
-  limit: "1mb",
-  strict: true
-}));
-
 // ============================================
 // CONFIGURATION
 // ============================================
 
 const PORT = process.env.PORT || 3000;
 
-const TELEGRAM_BOT_TOKEN =
-  process.env.TELEGRAM_BOT_TOKEN;
-
-const TELEGRAM_CHAT_ID =
-  process.env.TELEGRAM_CHAT_ID;
-
-const WEBHOOK_SECRET =
-  process.env.WEBHOOK_SECRET;
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
 
 const TELEGRAM_API =
   `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}`;
+
+// ============================================
+// MIDDLEWARE
+// ============================================
+
+app.use(express.json({
+  limit: "1mb",
+  strict: true
+}));
 
 // ============================================
 // UTILITY FUNCTIONS
@@ -40,48 +39,63 @@ function escapeHtml(value) {
     .replace(/>/g, "&gt;");
 }
 
-function getValue(obj, paths, fallback = "-") {
-  for (const path of paths) {
-    const value = path
-      .split(".")
-      .reduce((current, key) => current?.[key], obj);
-
-    if (
-      value !== undefined &&
-      value !== null &&
-      value !== ""
-    ) {
-      return value;
-    }
+function getText(value, fallback = "-") {
+  if (
+    value === undefined ||
+    value === null ||
+    String(value).trim() === ""
+  ) {
+    return fallback;
   }
 
-  return fallback;
+  return String(value);
 }
 
-function normalizeStatus(value) {
-  const status = String(value ?? "").toUpperCase();
+function normalizeStatus(status) {
+  const value = String(status || "")
+    .trim()
+    .toLowerCase();
 
   if (
-    ["OK", "NORMAL", "RECOVERY", "RECOVERED", "RESOLVED"].includes(status)
+    ["recovery", "recovered", "resolved", "normal"].includes(value)
   ) {
     return {
       label: "RECOVERY",
-      emoji: "✅"
+      emoji: "✅",
+      color: "SUCCESS"
+    };
+  }
+
+  if (value === "upgrade") {
+    return {
+      label: "LEVEL UPGRADE",
+      emoji: "🔺",
+      color: "WARNING"
+    };
+  }
+
+  if (value === "downgrade") {
+    return {
+      label: "LEVEL DOWNGRADE",
+      emoji: "🔻",
+      color: "INFO"
     };
   }
 
   if (
-    ["FIRING", "ALARM", "ALERT", "CRITICAL", "WARNING"].includes(status)
+    ["alarm", "firing", "alert", "triggered"].includes(value)
   ) {
     return {
       label: "FIRING",
-      emoji: "🚨"
+      emoji: "🚨",
+      color: "DANGER"
     };
   }
 
   return {
-    label: status || "UNKNOWN",
-    emoji: "⚠️"
+    label: getText(status, "UNKNOWN"),
+    emoji: "⚠️",
+    color: "UNKNOWN"
   };
 }
 
@@ -106,123 +120,172 @@ function formatTimestamp(value) {
 }
 
 // ============================================
+// PAYLOAD VALIDATION
+// ============================================
+
+function validatePayload(payload) {
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    Array.isArray(payload)
+  ) {
+    return false;
+  }
+
+  if (
+    !payload.account &&
+    !payload.alert &&
+    !payload.source
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+// ============================================
 // FORMAT TELEGRAM MESSAGE
 // ============================================
 
 function formatAlert(payload) {
-  const alertName = getValue(payload, [
-    "alert_name",
-    "alarm_name",
-    "policy_name",
-    "policyName",
-    "alarmName",
-    "alarm_policy_name"
-  ], "Tencent Cloud APM Alert");
+  const account = payload.account || {};
+  const alert = payload.alert || {};
 
-  const alertContent = getValue(payload, [
-    "alert_content",
-    "content",
-    "alarm_content",
-    "description",
-    "message"
-  ], "No alert description provided");
+  const status = normalizeStatus(alert.status);
 
-  const application = getValue(payload, [
-    "application",
-    "app_name",
-    "application_name",
-    "service_name",
-    "serviceName"
-  ]);
+  const level = getText(alert.level);
 
-  const appId = getValue(payload, [
-    "app_id",
-    "appId"
-  ]);
-
-  const level = getValue(payload, [
-    "current_level_text",
-    "current_level_fmt",
-    "current_level",
-    "alarm_level",
-    "severity",
-    "level"
-  ]);
-
-  const statusValue = getValue(payload, [
-    "status",
-    "alarm_status",
-    "alarmStatus",
-    "alert_status",
-    "event_status"
-  ], "FIRING");
-
-  const status = normalizeStatus(statusValue);
-
-  const timestamp = formatTimestamp(
-    getValue(payload, [
-      "timestamp",
-      "time",
-      "alarm_time",
-      "start_time",
-      "event_time"
-    ], null)
+  const alertName = getText(
+    alert.policy_name,
+    "Tencent Cloud Monitoring Alert"
   );
 
-  const consoleLink = getValue(payload, [
-    "console_link",
-    "consoleLink",
-    "alarm_url",
-    "detail_url"
-  ], null);
+  const serverName = getText(alert.server_name);
+  const content = getText(alert.content);
+  const alarmObject = getText(alert.object);
 
-  const templateName = getValue(payload, [
-    "template_name",
-    "content_tmpl_name"
-  ]);
+  const project = getText(alert.project_name);
+  const region = getText(alert.region);
+
+  const appId = getText(alert.app_id);
+  const policy = getText(alert.policy_name);
+
+  const triggeredTime = formatTimestamp(
+    alert.triggered_time
+  );
+
+  const duration = getText(alert.duration, "");
+  const recoveryTime = getText(alert.recovery_time, "");
+
+  const currentValue = getText(
+    alert.current_value,
+    ""
+  );
+
+  const previousLevel = getText(
+    alert.previous_level,
+    ""
+  );
+
+  const tooltip = getText(
+    alert.tooltip,
+    ""
+  );
+
+  const consoleLink = getText(
+    alert.console_link,
+    ""
+  );
 
   const lines = [
-    `${status.emoji} <b>Alert Apm IT DT </b>`,
+    `${status.emoji} <b>COMET PRODUCTION ALERT</b>`,
     "",
-    `📌 <b>Alert:</b> ${escapeHtml(alertName)}`,
-    `📊 <b>Application:</b> ${escapeHtml(application)}`,
-    `🆔 <b>App ID:</b> ${escapeHtml(appId)}`,
-    `⚠️ <b>Severity:</b> ${escapeHtml(level)}`,
     `🔔 <b>Status:</b> ${escapeHtml(status.label)}`,
-    `🕒 <b>Time (WIB):</b> ${escapeHtml(timestamp)}`,
+    `⚠️ <b>Severity:</b> ${escapeHtml(level)}`,
     "",
-    "📝 <b>Alert Details</b>",
-    escapeHtml(alertContent)
+    "👤 <b>ACCOUNT INFORMATION</b>",
+    `Account ID: <code>${escapeHtml(getText(account.uin))}</code>`,
+    `Nickname: ${escapeHtml(getText(account.nickname))}`,
+    "",
+    "🚨 <b>ALERT INFORMATION</b>",
+    `Alert: ${escapeHtml(alertName)}`,
+    `Server: ${escapeHtml(serverName)}`,
+    `Content: ${escapeHtml(content)}`,
+    `Alarm Object: ${escapeHtml(alarmObject)}`
   ];
 
-  if (consoleLink && consoleLink !== "-") {
-    const safeUrl = String(consoleLink);
-
-    if (/^https:\/\/[^\s<>]+$/i.test(safeUrl)) {
-      lines.push("");
-      lines.push(
-        `🔗 <a href="${escapeHtml(safeUrl)}">Open Tencent Cloud Console</a>`
-      );
-    }
+  if (currentValue) {
+    lines.push(
+      `Current Value: ${escapeHtml(currentValue)}`
+    );
   }
 
-  lines.push("");
+  if (
+    previousLevel &&
+    ["upgrade", "downgrade"].includes(
+      String(alert.status || "").toLowerCase()
+    )
+  ) {
+    lines.push(
+      `Level Change: ${escapeHtml(previousLevel)} → ${escapeHtml(level)}`
+    );
+  }
+
   lines.push(
-    `🏷 <b>Source:</b> Tencent Cloud APM`
+    "",
+    "🌐 <b>PROJECT INFORMATION</b>",
+    `Project: ${escapeHtml(project)}`,
+    `Region: ${escapeHtml(region)}`,
+    `APPID: <code>${escapeHtml(appId)}</code>`,
+    `Alarm Policy: ${escapeHtml(policy)}`,
+    "",
+    "🕒 <b>TIME INFORMATION</b>",
+    `Triggered Time: ${escapeHtml(triggeredTime)}`
   );
+
+  if (duration) {
+    lines.push(
+      `Duration: ${escapeHtml(duration)}`
+    );
+  }
+
+  if (recoveryTime) {
+    lines.push(
+      `Recovery Time: ${escapeHtml(recoveryTime)}`
+    );
+  }
+
+  if (tooltip) {
+    lines.push(
+      "",
+      "ℹ️ <b>Additional Information</b>",
+      escapeHtml(tooltip)
+    );
+  }
+
+  if (
+    consoleLink &&
+    /^https:\/\/[^\s<>]+$/i.test(consoleLink)
+  ) {
+    lines.push(
+      "",
+      `🔗 <a href="${escapeHtml(consoleLink)}">Open Tencent Cloud Console</a>`
+    );
+  }
+
   lines.push(
-    `📋 <b>Template:</b> ${escapeHtml(templateName)}`
-  );
-  lines.push("");
-  lines.push(
-    "<i>Tencent APM Centralized Monitoring</i>"
+    "",
+    "━━━━━━━━━━━━━━━━━━",
+    "<i>COMET Centralized Monitoring</i>",
+    "<i>Powered by Tencent Cloud + Railway</i>"
   );
 
   let message = lines.join("\n");
 
-  // Telegram maximum message length: 4096 characters.
+  // Telegram message limit: 4096 characters.
   if (message.length > 3900) {
-    message = message.slice(0, 3850) +
+    message =
+      message.slice(0, 3800) +
       "\n\n<i>Message truncated.</i>";
   }
 
@@ -230,7 +293,7 @@ function formatAlert(payload) {
 }
 
 // ============================================
-// TELEGRAM SENDER
+// TELEGRAM SERVICE
 // ============================================
 
 async function sendTelegramMessage(message) {
@@ -256,7 +319,7 @@ async function sendTelegramMessage(message) {
 
 app.get("/", (req, res) => {
   res.status(200).json({
-    service: "Tencent Cloud APM Telegram Integration",
+    service: "COMET Tencent APM Telegram Integration",
     status: "running",
     environment: process.env.NODE_ENV || "production",
     timestamp: new Date().toISOString()
@@ -267,22 +330,26 @@ app.get("/health", (req, res) => {
   res.status(200).json({
     status: "healthy",
     uptime: process.uptime(),
+    timezone: "Asia/Jakarta",
     timestamp: new Date().toISOString()
   });
 });
 
 // ============================================
-// WEBHOOK ENDPOINT
+// TENCENT CLOUD WEBHOOK
 // ============================================
 
 app.post("/tencent-apm-alert", async (req, res) => {
 
-  // Validate webhook secret from Tencent headers.
+  // 1. Validate webhook secret.
+
   if (
     !WEBHOOK_SECRET ||
     req.get("X-Webhook-Secret") !== WEBHOOK_SECRET
   ) {
-    console.warn("[SECURITY] Unauthorized webhook request");
+    console.warn(
+      "[SECURITY] Unauthorized webhook request"
+    );
 
     return res.status(401).json({
       success: false,
@@ -290,9 +357,15 @@ app.post("/tencent-apm-alert", async (req, res) => {
     });
   }
 
-  // Validate Telegram configuration.
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
-    console.error("[CONFIG] Telegram configuration missing");
+  // 2. Validate Telegram configuration.
+
+  if (
+    !TELEGRAM_BOT_TOKEN ||
+    !TELEGRAM_CHAT_ID
+  ) {
+    console.error(
+      "[CONFIG] Telegram configuration missing"
+    );
 
     return res.status(500).json({
       success: false,
@@ -300,37 +373,51 @@ app.post("/tencent-apm-alert", async (req, res) => {
     });
   }
 
+  // 3. Validate payload.
+
   const payload = req.body;
 
-  if (
-    !payload ||
-    typeof payload !== "object" ||
-    Array.isArray(payload)
-  ) {
+  if (!validatePayload(payload)) {
+    console.warn(
+      "[WEBHOOK] Invalid payload received"
+    );
+
     return res.status(400).json({
       success: false,
-      message: "Invalid JSON payload"
+      message: "Invalid Tencent Cloud payload"
     });
   }
 
-  console.log("[APM] Incoming alert received");
+  // 4. Process alert.
+
+  console.log(
+    "[APM] Alert received",
+    {
+      source: payload.source,
+      status: payload.alert?.status,
+      policy: payload.alert?.policy_name
+    }
+  );
 
   try {
-    const telegramMessage = formatAlert(payload);
+    const message = formatAlert(payload);
 
-    const telegramResult = await sendTelegramMessage(
-      telegramMessage
-    );
+    // 5. Send Telegram notification.
+
+    const result = await sendTelegramMessage(message);
 
     console.log(
-      "[TELEGRAM] Message delivered:",
-      telegramResult.result.message_id
+      "[TELEGRAM] Message successfully delivered",
+      {
+        messageId: result.result.message_id,
+        chatId: result.result.chat.id
+      }
     );
 
     return res.status(200).json({
       success: true,
-      message: "Alert successfully delivered to Telegram",
-      message_id: telegramResult.result.message_id
+      message: "Alert delivered successfully",
+      message_id: result.result.message_id
     });
 
   } catch (error) {
@@ -342,7 +429,7 @@ app.post("/tencent-apm-alert", async (req, res) => {
 
     return res.status(502).json({
       success: false,
-      message: "Failed to deliver alert to Telegram"
+      message: "Telegram delivery failed"
     });
   }
 });
@@ -363,7 +450,10 @@ app.use((req, res) => {
 // ============================================
 
 app.use((error, req, res, next) => {
-  console.error("[SERVER ERROR]", error.message);
+  console.error(
+    "[SERVER ERROR]",
+    error.message
+  );
 
   if (res.headersSent) {
     return next(error);
@@ -380,14 +470,12 @@ app.use((error, req, res, next) => {
 // ============================================
 
 app.listen(PORT, "0.0.0.0", () => {
-
-  console.log("------------------------------------");
-  console.log("Alert DT APM TELEGRAM INTEGRATION");
-  console.log("------------------------------------");
+  console.log("====================================");
+  console.log("COMET APM TELEGRAM INTEGRATION");
+  console.log("====================================");
   console.log(`Server running on port ${PORT}`);
-  console.log("Health check: /health");
-  console.log("Webhook: /tencent-apm-alert");
+  console.log("Health endpoint: /health");
+  console.log("Webhook endpoint: /tencent-apm-alert");
   console.log("Timezone: Asia/Jakarta");
-  console.log("------------------------------------");
-
+  console.log("====================================");
 });
