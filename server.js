@@ -598,7 +598,24 @@ app.post("/tencent-apm-alert", (req, res) => {
   }
 
   const payload = req.body;
+console.log("========== TENCENT APM RAW DATA ==========");
 
+console.log(
+  "[APM OBJECT]",
+  JSON.stringify(payload?.alert?.object, null, 2)
+);
+
+console.log(
+  "[APM PROJECT]",
+  JSON.stringify(payload?.alert?.project_name)
+);
+
+console.log(
+  "[APM ALERT FIELDS]",
+  JSON.stringify(payload?.alert, null, 2)
+);
+
+console.log("==========================================");
   // Payload validation
   if (
     !payload ||
